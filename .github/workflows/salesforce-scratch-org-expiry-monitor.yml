@@ -65,7 +65,7 @@ jobs:
             --sfdx-url-stdin \
             --alias devhub-monitor \
             --set-default-dev-hub \
-            --json >/dev/null
+            --json
 
       - name: Retrieve scratch org records from ScratchOrgInfo
         shell: bash
