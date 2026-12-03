@@ -29,10 +29,10 @@ jobs:
       name: salesforce-monitoring
 
     env:
-      SF_DEV_HUB_AUTH_URL: ${{ secrets.SF_DEV_HUB_AUTH_URL }}
-      GMAIL_USERNAME: ${{ secrets.GMAIL_USERNAME }}
-      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-      SALESFORCE_ADMIN_EMAIL: ${{ secrets.SALESFORCE_ADMIN_EMAIL }}
+      SF_DEV_HUB_AUTH_URL: ${{ secrets.SF_AUTH_URL }}
+      GMAIL_USERNAME: ${{ secrets.SMTP_USERNAME }}
+      GMAIL_APP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      SALESFORCE_ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
       SEND_EMAILS: ${{ github.event_name == 'schedule' || inputs.send_notifications == true }}
       TZ: Asia/Kolkata
 
@@ -76,7 +76,6 @@ jobs:
           # expired/deleted records without scanning an unlimited audit history.
           sf data query \
             --target-org devhub-monitor \
-            --use-tooling-api \
             --query "SELECT Id, OrgName, ScratchOrg, SignupUsername, CreatedDate, ExpirationDate, Status, CreatedBy.Name, CreatedBy.Email FROM ScratchOrgInfo WHERE CreatedDate = LAST_N_DAYS:31 ORDER BY CreatedDate DESC" \
             --json > "$RUNNER_TEMP/scratch-orgs.json"
 
