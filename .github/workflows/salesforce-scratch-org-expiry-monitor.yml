@@ -61,11 +61,16 @@ jobs:
         run: |
           set -euo pipefail
           set +x
-          printf '%s' "$SF_DEV_HUB_AUTH_URL" | sf org login sfdx-url \
-            --alias=devhub-monitor \
+          AUTH_FILE="$RUNNER_TEMP/sfdx-auth-url.txt"
+          umask 077
+          printf '%s' "$SF_DEV_HUB_AUTH_URL" > "$AUTH_FILE"
+          trap 'rm -f "$AUTH_FILE"' EXIT
+
+          sf org login sfdx-url \
+            --sfdx-url-file "$AUTH_FILE" \
             --set-default-dev-hub \
-            --json \
-            --sfdx-url-stdin
+            --alias devhub-monitor \
+            --json
 
       - name: Retrieve scratch org records from ScratchOrgInfo
         shell: bash
