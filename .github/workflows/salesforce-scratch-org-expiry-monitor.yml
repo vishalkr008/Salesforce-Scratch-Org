@@ -1,0 +1,267 @@
+name: Salesforce Scratch Org Expiry Monitor
+
+on:
+  # 03:30 UTC = 09:00 Asia/Kolkata. Scheduled workflows use UTC.
+  schedule:
+    - cron: '30 3 * * *'
+
+  workflow_dispatch:
+    inputs:
+      send_notifications:
+        description: 'Send threshold emails on this manual run (leave false for a safe report-only run)'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: salesforce-scratch-org-expiry-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor-scratch-orgs:
+    name: Query Dev Hub and send expiry alerts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: salesforce-monitoring
+
+    env:
+      SF_DEV_HUB_AUTH_URL: ${{ secrets.SF_DEV_HUB_AUTH_URL }}
+      GMAIL_USERNAME: ${{ secrets.GMAIL_USERNAME }}
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+      SALESFORCE_ADMIN_EMAIL: ${{ secrets.SALESFORCE_ADMIN_EMAIL }}
+      SEND_EMAILS: ${{ github.event_name == 'schedule' || inputs.send_notifications == true }}
+      TZ: Asia/Kolkata
+
+    steps:
+      - name: Validate required environment secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for secret_name in SF_DEV_HUB_AUTH_URL GMAIL_USERNAME GMAIL_APP_PASSWORD SALESFORCE_ADMIN_EMAIL; do
+            if [[ -z "${!secret_name:-}" ]]; then
+              echo "::error::Missing required Environment Secret: ${secret_name}"
+              exit 1
+            fi
+          done
+
+      - name: Install Salesforce CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global @salesforce/cli@2
+          sf --version
+          python3 --version
+
+      - name: Authenticate to the Salesforce Dev Hub
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          printf '%s' "$SF_DEV_HUB_AUTH_URL" | sf org login sfdx-url \
+            --sfdx-url-stdin \
+            --alias devhub-monitor \
+            --set-default-dev-hub \
+            --json >/dev/null
+
+      - name: Retrieve scratch org records from ScratchOrgInfo
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Scratch orgs can have a maximum requested duration of 30 days.
+          # Looking back 31 days captures currently active orgs plus recently
+          # expired/deleted records without scanning an unlimited audit history.
+          sf data query \
+            --target-org devhub-monitor \
+            --use-tooling-api \
+            --query "SELECT Id, OrgName, ScratchOrg, SignupUsername, CreatedDate, ExpirationDate, Status, CreatedBy.Name, CreatedBy.Email FROM ScratchOrgInfo WHERE CreatedDate = LAST_N_DAYS:31 ORDER BY CreatedDate DESC" \
+            --json > "$RUNNER_TEMP/scratch-orgs.json"
+
+      - name: Build monitoring report and send 7/3/1-day email alerts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import html
+          import json
+          import os
+          import smtplib
+          import ssl
+          import sys
+          from datetime import date, datetime
+          from email.message import EmailMessage
+          from zoneinfo import ZoneInfo
+
+          IST = ZoneInfo("Asia/Kolkata")
+          TODAY = datetime.now(IST).date()
+          ALERT_DAYS = {7, 3, 1}
+          ADMIN_EMAIL = os.environ["SALESFORCE_ADMIN_EMAIL"].strip()
+          SEND_EMAILS = os.environ.get("SEND_EMAILS", "false").lower() == "true"
+
+          def cell(value):
+              text = "" if value is None else str(value)
+              return html.escape(text).replace("|", "&#124;").replace("\r", " ").replace("\n", " ")
+
+          def parse_created(value):
+              if not value:
+                  return "N/A"
+              value = str(value).replace("Z", "+00:00")
+              if value.endswith("+0000"):
+                  value = value[:-5] + "+00:00"
+              try:
+                  parsed = datetime.fromisoformat(value)
+                  if parsed.tzinfo is None:
+                      parsed = parsed.replace(tzinfo=ZoneInfo("UTC"))
+                  return parsed.astimezone(IST).strftime("%Y-%m-%d %H:%M IST")
+              except ValueError:
+                  return str(value)
+
+          def normalised_status(raw_status, remaining_days):
+              raw = (raw_status or "Unknown").strip()
+              if raw.lower() == "deleted":
+                  return "Deleted"
+              if remaining_days is not None and remaining_days < 0:
+                  return "Expired"
+              if raw.lower() == "active" and remaining_days is not None and 0 <= remaining_days <= 7:
+                  return "Expiring Soon"
+              return raw
+
+          source_path = os.path.join(os.environ["RUNNER_TEMP"], "scratch-orgs.json")
+          with open(source_path, "r", encoding="utf-8") as file:
+              payload = json.load(file)
+
+          if payload.get("status", 0) != 0:
+              raise SystemExit("Salesforce CLI reported an unsuccessful query.")
+
+          result = payload.get("result") or {}
+          records = result.get("records") or []
+          rows = []
+          eligible = []
+          errors = []
+
+          for record in records:
+              creator = record.get("CreatedBy") or {}
+              expiry_raw = record.get("ExpirationDate")
+              expiry = date.fromisoformat(str(expiry_raw)[:10]) if expiry_raw else None
+              remaining = (expiry - TODAY).days if expiry else None
+              raw_status = record.get("Status") or "Unknown"
+              creator_email = (creator.get("Email") or "").strip()
+              row = {
+                  "name": record.get("OrgName") or "(name not set)",
+                  "org_id": record.get("ScratchOrg") or "N/A",
+                  "username": record.get("SignupUsername") or "N/A",
+                  "developer": creator.get("Name") or "Unknown",
+                  "developer_email": creator_email,
+                  "created": parse_created(record.get("CreatedDate")),
+                  "expiry": str(expiry) if expiry else "N/A",
+                  "remaining": remaining,
+                  "raw_status": raw_status,
+                  "status": normalised_status(raw_status, remaining),
+                  "record_id": record.get("Id") or "N/A",
+              }
+              rows.append(row)
+              if raw_status.lower() == "active" and remaining in ALERT_DAYS:
+                  eligible.append(row)
+
+          # Report every returned record and all requested monitoring fields.
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write("## Salesforce Scratch Org Expiry Monitoring\n\n")
+                  summary.write(f"- **Report date:** {TODAY} (Asia/Kolkata)\n")
+                  summary.write(f"- **Records retrieved:** {len(rows)} (created in the last 31 days)\n")
+                  summary.write(f"- **Active records at 7/3/1-day thresholds:** {len(eligible)}\n")
+                  summary.write(f"- **Email sending enabled:** {'Yes' if SEND_EMAILS else 'No (report only)'}\n\n")
+                  summary.write("| Scratch Org Name | Org ID | Username | Developer | Developer Company Email | Created Date | Expiration Date | Remaining Days | Org Status |\n")
+                  summary.write("|---|---|---|---|---|---|---|---:|---|\n")
+                  for row in rows:
+                      remaining = "N/A" if row["remaining"] is None else str(row["remaining"])
+                      summary.write(
+                          "| " + " | ".join([
+                              cell(row["name"]), cell(row["org_id"]), cell(row["username"]),
+                              cell(row["developer"]), cell(row["developer_email"]),
+                              cell(row["created"]), cell(row["expiry"]), cell(remaining),
+                              cell(row["status"]),
+                          ]) + " |\n"
+                      )
+                  summary.write("\n")
+
+          print(f"Retrieved {len(rows)} ScratchOrgInfo record(s).")
+          print(f"Found {len(eligible)} active org(s) at 7/3/1-day notification thresholds.")
+
+          if not SEND_EMAILS:
+              print("Report-only mode: no email was sent. For manual email delivery, dispatch with send_notifications=true.")
+              sys.exit(0)
+
+          if not eligible:
+              print("No active scratch org is exactly 7, 3, or 1 day from expiry today; no email required.")
+              sys.exit(0)
+
+          gmail_user = os.environ["GMAIL_USERNAME"].strip()
+          gmail_password = os.environ["GMAIL_APP_PASSWORD"].replace(" ", "").strip()
+          sent_count = 0
+
+          try:
+              with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as smtp:
+                  smtp.ehlo()
+                  smtp.starttls(context=ssl.create_default_context())
+                  smtp.ehlo()
+                  smtp.login(gmail_user, gmail_password)
+
+                  for row in eligible:
+                      developer_email = row["developer_email"]
+                      recipients = []
+                      if developer_email:
+                          recipients.append(developer_email)
+                      if not any(address.lower() == ADMIN_EMAIL.lower() for address in recipients):
+                          recipients.append(ADMIN_EMAIL)
+
+                      if not developer_email:
+                          errors.append(f"{row['record_id']}: CreatedBy.Email is blank; sent to admin only")
+
+                      subject = f"[Salesforce Scratch Org] {row['name']} expires in {row['remaining']} day(s)"
+                      message = EmailMessage()
+                      message["From"] = gmail_user
+                      message["To"] = developer_email or ADMIN_EMAIL
+                      if developer_email and ADMIN_EMAIL.lower() != developer_email.lower():
+                          message["Cc"] = ADMIN_EMAIL
+                      message["Subject"] = subject
+                      message.set_content(
+                          "Salesforce Scratch Org Expiry Reminder\n\n"
+                          f"Your scratch org is due to expire in {row['remaining']} day(s).\n\n"
+                          f"Scratch Org Name: {row['name']}\n"
+                          f"Org ID: {row['org_id']}\n"
+                          f"Username: {row['username']}\n"
+                          f"Developer: {row['developer']}\n"
+                          f"Developer Company Email (Dev Hub creator): {developer_email or 'Not available'}\n"
+                          f"Creation Date: {row['created']}\n"
+                          f"Expiration Date: {row['expiry']}\n"
+                          f"Remaining Days: {row['remaining']}\n"
+                          f"Org Status: {row['status']}\n\n"
+                          "Please save and commit any required work, then create a replacement scratch org if needed.\n\n"
+                          "This message was generated automatically by GitHub Actions."
+                      )
+
+                      try:
+                          smtp.send_message(message, to_addrs=recipients)
+                          sent_count += 1
+                          print(f"Sent expiry reminder for ScratchOrgInfo record {row['record_id']} ({row['remaining']} day(s) remaining).")
+                      except Exception as exc:
+                          errors.append(f"{row['record_id']}: email send failed ({type(exc).__name__}: {exc})")
+
+          except Exception as exc:
+              raise SystemExit(f"Gmail SMTP connection/authentication failed: {type(exc).__name__}: {exc}")
+
+          print(f"Successfully sent {sent_count} expiry reminder(s).")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write(f"**Email reminders sent:** {sent_count}\n\n")
+
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}")
+              raise SystemExit(f"Completed with {len(errors)} email/recipient issue(s). Check the workflow log.")
+          PY
