@@ -62,10 +62,10 @@ jobs:
           set -euo pipefail
           set +x
           printf '%s' "$SF_DEV_HUB_AUTH_URL" | sf org login sfdx-url \
-            --sfdx-url-stdin \
-            --alias devhub-monitor \
+            --alias=devhub-monitor \
             --set-default-dev-hub \
-            --json
+            --json \
+            --sfdx-url-stdin
 
       - name: Retrieve scratch org records from ScratchOrgInfo
         shell: bash
